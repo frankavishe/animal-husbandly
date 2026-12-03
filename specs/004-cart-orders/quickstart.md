@@ -44,3 +44,48 @@ Use two approved shops A and B with published listings (stock 10 and 5), a custo
    CANCELLED by MARKETPLACE, stock back.
 10. **Admin (US5)**: filter `GET /admin/orders`; cancel a CONFIRMED sub-order → stock back; a DISPATCHED one → stock
     unchanged; missing reason → 400. The customer sees the actor as MARKETPLACE.
+
+## Validation results (2026-12-03)
+
+Machine: Windows 11, 14 logical CPUs, Node 24.15.0, PostgreSQL 16 in Docker; app run from `dist/` (`node dist/main`).
+
+### Quality gate (T040)
+| Check | Result |
+|---|---|
+| `npm run lint` | pass |
+| `npm run build` | pass |
+| `npm test` | 30 suites, 592 tests pass (Jest warns that one worker did not exit cleanly; no failures) |
+| `npm run test:e2e` | 15 suites, 197 tests pass |
+
+### Manual scenarios (T040)
+All 10 scenarios above were run as a scripted HTTP walk-through against the dev database (scripts kept outside the
+repository): 48/48 checks pass, including scenario 9 (the restarted app logged `Expired 1 sub-order(s); 0 failed`).
+SC-001: one purchase through the API (first add-to-cart to checkout 201) took 0.35 s, far under 2 minutes.
+
+### SC-007 performance (T039)
+Disposable PostgreSQL (throwaway container, removed afterwards) with 10,000 seeded orders (13,334 sub-orders,
+26,668 history rows), 2 shops with 10 listings, 200 customers. 100 concurrent virtual users: 80 customers (view cart,
+add to cart, view cart, checkout, list orders, open order, cancel the new sub-orders), 10 vendors (order list +
+detail), 10 admins (filtered order list + detail). Warm-up excluded. Load generator ran on the same machine.
+
+**Run 1: realistic pacing** (1–3 s pause before each request), 90 s measured, 4,773 requests, 0 errors:
+
+| Endpoint | p95 (ms) |
+|---|---|
+| GET /cart | 42 |
+| POST /cart/items | 127 |
+| POST /orders (checkout) | 243 |
+| GET /orders | 76 |
+| GET /orders/:id | 63 |
+| GET /vendors/me/orders, /:id | 133, 64 |
+| GET /admin/orders, /:id | 126, 54 |
+| All requests | 104 |
+
+**SC-007 met**: cart views, checkouts and order pages are all well under 1 s at p95.
+
+**Run 2: stress, no pauses** (every user fires requests back-to-back), 60 s measured, 9,928 requests, 0 errors:
+reads stay under 1 s (GET /cart 775, order pages 541–880), but writes that lock the same 10 listing rows queue up:
+POST /cart/items 1,243, checkout 1,644, cancel 1,350 ms at p95. A larger Prisma pool (`connection_limit=40`) made
+reads faster but writes slower (checkout p95 3,299 ms), so the limit is row-lock contention on hot listings (by
+design: listing locks prevent overselling, R3), not connection starvation. Known limit, to revisit if real
+traffic concentrates on a few listings.
